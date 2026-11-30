@@ -1,10 +1,19 @@
+import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
+import { setPageMeta } from "@/lib/page-meta";
 import { ChevronLeft, MapPin, Phone, Mail, Clock } from "lucide-react";
 import { Footer } from "@/components/layout/Footer";
 import biteMeLogo from "@/assets/bite-me-logo.png";
 
 export default function About() {
   const navigate = useNavigate();
+  useEffect(() => {
+    setPageMeta(
+      'BITE ME JAPANについて | バイトミー (BITEME) JAPAN',
+      'BITE ME JAPANの運営会社・所在地・お問い合わせ先・お買い物ガイドをご案内します。',
+      'https://biteme.co.jp/about',
+    );
+  }, []);
 
   return (
     <div className="bg-background min-h-screen flex flex-col">
