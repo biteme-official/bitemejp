@@ -1,4 +1,5 @@
-﻿import { useState } from "react";
+﻿import { useEffect, useState } from "react";
+import { setPageMeta } from "@/lib/page-meta";
 import { Link } from "react-router-dom";
 import { Header } from "@/components/layout/Header";
 import { Footer } from "@/components/layout/Footer";
@@ -10,6 +11,13 @@ import { cn } from "@/lib/utils";
 
 export default function BlogList() {
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  useEffect(() => {
+    setPageMeta(
+      'ブログ | バイトミー (BITEME) JAPAN',
+      '愛犬との毎日に役立つガイド、ヒント、ストーリー。',
+      'https://biteme.co.jp/blog',
+    );
+  }, []);
   const categories = getAllCategories();
 
   const filtered = selectedCategory
