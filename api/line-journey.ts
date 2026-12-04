@@ -333,7 +333,22 @@ async function fetchCandidates(token: string, now: number): Promise<Candidate[]>
  * ⚠️ 이게 없으면 방금 결제한 사람에게 "장바구니가 남아 있다"고 보낸다.
  *    대기했다 보낼 때도 이 확인을 다시 해야 한다 — 조건은 대기하는 동안 바뀐다.
  */
-async function fetchRecentBuyers(token: string, now: number): Promise<Set<string>> {
+/**
+ * 고객별 가장 최근 주문 시각(ms). 「샀는가」는 기간이 아니라 **사건(이탈·담기) 시각 기준**으로 본다 (#338).
+ *
+ * 읽는 범위를 사흘 남짓으로 늘리면서, 「기간 안에 주문이 있으면 제외」로 두면 사흘 전에 산 사람이
+ * 오늘 새로 버린 장바구니까지 막힌다. 그래서 사건 24시간 전 이후의 주문만 「샀다」로 본다 —
+ * 예전 판정(최근 하루 남짓 안의 주문)과 같은 폭이다.
+ */
+export type BuyerTimes = Map<string, number>;
+const BOUGHT_BEFORE_EVENT_H = 24;
+export function boughtAround(buyers: BuyerTimes, gid: string | undefined, eventAt: number): boolean {
+  if (!gid) return false;
+  const at = buyers.get(gid);
+  return at !== undefined && at >= eventAt - BOUGHT_BEFORE_EVENT_H * 3600_000;
+}
+
+async function fetchRecentBuyers(token: string, now: number): Promise<BuyerTimes> {
   // 2통째·유예까지 보려면 사흘 남짓을 봐야 한다 (#338). 250건 한 쪽이라 큰 세일 땐 모자랄 수 있다.
   const since = new Date(now - (ABANDON_LOOKBACK_H + 2) * 3600_000).toISOString();
   const res = await adminGraphQL<{
@@ -347,11 +362,14 @@ async function fetchRecentBuyers(token: string, now: number): Promise<Set<string
     }`,
     { q: `created_at:>=${since.slice(0, 10)}` },
   );
-  const set = new Set<string>();
+  const map: BuyerTimes = new Map();
   for (const e of res?.data?.orders?.edges ?? []) {
-    if (e.node.customer?.id) set.add(e.node.customer.id);
+    const id = e.node.customer?.id;
+    if (!id) continue;
+    const at = new Date(e.node.createdAt).getTime();
+    if ((map.get(id) ?? -Infinity) < at) map.set(id, at);
   }
-  return set;
+  return map;
 }
 
 /**
@@ -511,14 +529,15 @@ interface JourneyPlan {
 async function planCartRecovery(
   now: number,
   abandoned: Candidate[],
-  buyers: Set<string>,
+  buyers: BuyerTimes,
 ): Promise<JourneyPlan> {
   const [handled, deferred] = await Promise.all([alreadyHandled(CART_RECOVERY), loadDeferred(CART_RECOVERY, now)]);
 
   const candidates = abandoned.filter((c) =>
     inWindowWithGrace(c.ageH, MIN_AGE_HOURS, MAX_AGE_HOURS + 1e-9, GRACE_H[CART_RECOVERY], deferred.has(c.checkoutId)),
   );
-  const fresh = candidates.filter((c) => !buyers.has(c.customerGid) && !handled.has(c.checkoutId));
+  const bought = (c: Candidate) => boughtAround(buyers, c.customerGid, new Date(c.createdAt).getTime());
+  const fresh = candidates.filter((c) => !bought(c) && !handled.has(c.checkoutId));
 
   // 같은 사람이 여러 번 이탈했으면 가장 최근 것 하나만
   const perUser = new Map<string, Candidate>();
@@ -531,7 +550,7 @@ async function planCartRecovery(
     journey: CART_RECOVERY,
     found: candidates.length,
     excluded: {
-      구매함: candidates.filter((c) => buyers.has(c.customerGid)).length,
+      구매함: candidates.filter(bought).length,
       이미발송: candidates.filter((c) => handled.has(c.checkoutId)).length,
     },
     // 실제로 나갈 링크(추적 링크) 그대로 만든다 — 문안 확인이 링크 확인을 겸해야 한다
@@ -693,8 +712,8 @@ export function selectCartAddTargets(input: {
   now: number;
   /** 결제창까지 간 사람 — 저니 1 의 몫 */
   checkoutReached: Set<string>;
-  /** 최근 주문한 고객 gid */
-  buyers: Set<string>;
+  /** 고객별 최근 주문 시각 */
+  buyers: BuyerTimes;
   gidByLine: Map<string, string>;
   /** 이미 이 카트 구성으로 보낸 ref */
   handled: Set<string>;
@@ -732,7 +751,7 @@ export function selectCartAddTargets(input: {
   });
   const boughtOf = (s: CartSnapshot) => {
     const gid = gidByLine.get(s.lineUserId);
-    return !!gid && buyers.has(gid);
+    return boughtAround(buyers, gid, s.at);
   };
 
   return {
@@ -755,7 +774,7 @@ async function planCartAdd(
   /** 결제창까지 간 사람 — 저니 1 의 몫이라 여기서 뺀다 */
   checkoutReached: Set<string>,
   members: Member[],
-  buyers: Set<string>,
+  buyers: BuyerTimes,
 ): Promise<JourneyPlan> {
   const [snapshots, handled, deferred] = await Promise.all([
     fetchCartSnapshots(now),
@@ -1179,7 +1198,7 @@ export function buildCartFollowupMessage(itemTitle: string | null, itemCount: nu
 async function planCartFollowup(
   now: number,
   abandoned: Candidate[],
-  buyers: Set<string>,
+  buyers: BuyerTimes,
   members: Member[],
 ): Promise<JourneyPlan> {
   const [firsts, snapshots, handled, deferred] = await Promise.all([
@@ -1216,7 +1235,7 @@ async function planCartFollowup(
         excluded.카트바뀜++;
         continue;
       }
-      if (buyers.has(c.customerGid)) {
+      if (boughtAround(buyers, c.customerGid, new Date(c.createdAt).getTime())) {
         excluded.구매함++;
         continue;
       }
@@ -1234,7 +1253,7 @@ async function planCartFollowup(
         continue;
       }
       const gid = gidByLine.get(f.userId);
-      if (gid && buyers.has(gid)) {
+      if (boughtAround(buyers, gid, s.at)) {
         excluded.구매함++;
         continue;
       }
@@ -1509,7 +1528,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       runs(CART_ADD) || runs(CART_FOLLOWUP) || runs(REPEAT_PURCHASE) || runs(FIRST_PURCHASE) || runs(WELCOME_D7)
         ? fetchAudience()
         : Promise.resolve([] as Member[]),
-      needsCarts ? fetchRecentBuyers(token, now) : Promise.resolve(new Set<string>()),
+      needsCarts ? fetchRecentBuyers(token, now) : Promise.resolve(new Map() as BuyerTimes),
     ]);
 
     // 결제창 이탈은 한 번만 읽어 두 저니가 나눠 쓴다 (저니 1 = 대상, 저니 2 = 제외 조건).
