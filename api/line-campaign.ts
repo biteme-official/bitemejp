@@ -21,6 +21,7 @@ import { createClient } from '@supabase/supabase-js';
 import { CLICK_EVENT } from './line-click.js';
 import { SHOPIFY_API_VERSION } from './_shopify-api-version.js';
 import { quotaReserve, quotaStage } from './_line-quota.js';
+import { broadcastDays, broadcastLoad } from './_line-broadcast.js';
 const PLACEHOLDER_EMAIL_DOMAIN = '@line-user.biteme.co.jp';
 const SOURCE_TAG_PREFIX = 'line_src:';
 const LINE_ID_TAG_PREFIX = 'line_id:';
@@ -506,9 +507,24 @@ export async function applyFrequencyCap(userIds: string[], now = Date.now()): Pr
     counts.set(id, c);
   }
 
+  // 매니저에서 보낸 전체 발송은 사람별 기록이 없다. 그 주에 전체 발송이 있었으면 모두에게 한 통으로 센다 (#338).
+  // 조회가 실패하면 0 — 이 값 때문에 발송이 멈추면 안 된다.
+  const token = process.env.LINE_MESSAGING_CHANNEL_ACCESS_TOKEN;
+  const bDays = token
+    ? await broadcastDays(db, token, now).catch((e: unknown) => {
+        console.error('[LINE Send] 전체 발송 날짜 조회 실패, 빼고 진행합니다:', e);
+        return [] as number[];
+      })
+    : [];
+  const load = broadcastLoad(bDays, now);
+
   const result: CapResult = { allowed: [], capped: [], reasons: {} };
   for (const id of userIds) {
-    const c = counts.get(id);
+    const own = counts.get(id);
+    const c =
+      load.week || load.month
+        ? { day: own?.day ?? 0, week: (own?.week ?? 0) + load.week, month: (own?.month ?? 0) + load.month }
+        : own;
     const hit = !c
       ? null
       : c.day >= FREQUENCY_CAPS.day

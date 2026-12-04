@@ -39,11 +39,35 @@ import { allowedTarget, signClick } from './line-click.js';
 import { CART_EVENT, type CartLine } from './line-cart.js';
 import { alertExhausted, alertQuota, fetchQuotaStatus, isMonthlyLimitError } from './_line-quota.js';
 import { applyRichMenuSchedule } from './_line-richmenu-schedule.js';
+import { inWindowWithGrace, loadDeferred, recordDefers } from './_line-defer.js';
 
 const CART_RECOVERY = 'cart_recovery';
 const CART_ADD = 'cart_add';
 const REPEAT_PURCHASE = 'repeat_purchase_d21';
 const FIRST_PURCHASE = 'first_purchase_d1';
+/** 장바구니 이탈 2통째 — 1통째(복구·담기)를 받고 24시간 뒤에도 안 산 사람 (#338) */
+const CART_FOLLOWUP = 'cart_followup_24h';
+/** 연결 7일 뒤에도 안 산 사람에게 웰컴 쿠폰 리마인드 (#338) */
+const WELCOME_D7 = 'welcome_unused_d7';
+
+/**
+ * 새로 붙인 저니는 `LINE_JOURNEY_ENABLED=all` 이어도 켜지지 않는다. 이름을 직접 적어야 돈다.
+ * 하나씩 켜고 2주 동안 매출·차단(`/api/line-block-check?view=stats`)을 본 뒤 다음 것을 켜기 위해서다.
+ */
+const OPT_IN_JOURNEYS: ReadonlySet<string> = new Set([CART_FOLLOWUP, WELCOME_D7]);
+
+/**
+ * 하루 1통 한도에 밀린 대상을 창 뒤로 얼마나 더 기다려 주나(시간) (#338, `_line-defer.ts`).
+ * 장바구니는 하루가 지나면 신선도가 떨어져 짧게, 나머지는 사흘.
+ */
+const GRACE_H: Record<string, number> = {
+  [CART_RECOVERY]: 24,
+  [CART_ADD]: 24,
+  [CART_FOLLOWUP]: 24,
+  [REPEAT_PURCHASE]: 72,
+  [FIRST_PURCHASE]: 72,
+  [WELCOME_D7]: 72,
+};
 
 /**
  * 순서 = 우선순위. 앞에 있는 저니가 먼저 대상을 가져간다.
@@ -52,7 +76,28 @@ const FIRST_PURCHASE = 'first_purchase_d1';
  * 표본이 모자라 신호 세기(카트에 담았다 > 3주 전에 샀다)로 그 사이에 둔다.
  * 숫자가 쌓이면 이 줄을 다시 볼 것 — 순서를 정하는 건 모수가 아니라 회수율이다.
  */
-const JOURNEY_ORDER = [CART_RECOVERY, CART_ADD, REPEAT_PURCHASE, FIRST_PURCHASE] as const;
+const JOURNEY_ORDER = [CART_RECOVERY, CART_ADD, CART_FOLLOWUP, REPEAT_PURCHASE, FIRST_PURCHASE, WELCOME_D7] as const;
+
+/**
+ * 장바구니 이탈 2통째를 보내는 시점 — 1통째를 보내고 24~36시간 뒤.
+ * 36시간까지 여는 건 조용한 시간(21~09시) 때문이다. 저녁에 1통째를 받은 사람은 다음 날 저녁이나
+ * 그다음 날 아침에 받는다.
+ */
+const FOLLOWUP_MIN_H = 24;
+const FOLLOWUP_MAX_H = 36;
+
+/** 웰컴 쿠폰 리마인드 — 연결(고객 생성) 7~8일 뒤 */
+const WELCOME_D7_MIN_H = 7 * 24;
+const WELCOME_D7_MAX_H = 8 * 24;
+const WELCOME_D7_UTM = 'line_welcome_d7';
+
+/**
+ * 결제창 이탈을 읽는 범위(시간). 복구 저니(3~14h)+유예, 그리고 2통째가 1통째 복구 링크를
+ * 다시 쓰므로 그만큼 더 본다: 이탈 14h + 1통째 유예 24h + 2통째 36h + 유예 24h ≈ 98h.
+ */
+const ABANDON_LOOKBACK_H = 100;
+/** 카트 스냅샷을 읽는 범위(시간). 담기 1통째(최대 20h+유예 24h) 뒤 2통째(36h+유예 24h)까지 */
+const SNAPSHOT_LOOKBACK_H = 110;
 
 /**
  * 담기 이탈로 인정하는 구간.
@@ -97,7 +142,7 @@ const REPEAT_MAX_H = 22 * 24;
  * 판정할 수 있다. 생성일로 자르면 두 달 전에 주문하고 3주 전에 출고된 예약 주문이 빠진다.
  * 출고되면 주문 수정일이 갱신되므로 수정일로 자르면 함께 잡힌다.
  */
-const REPEAT_LOOKBACK_DAYS = 23;
+const REPEAT_LOOKBACK_DAYS = 26; // 창 22일 + 유예 3일 + 하루 (#338)
 
 const REPEAT_UTM = 'line_repeat_d21';
 const REPEAT_URL = `https://biteme.co.jp/?utm_source=line&utm_medium=line&utm_campaign=${REPEAT_UTM}`;
@@ -126,8 +171,12 @@ const INVITE_FIRST_PURCHASE_URL = firstPurchaseUrl('LINKUP10');
  * 1시간을 안 기다리면 "잠깐 다른 탭 보는 중"인 사람에게 알림이 간다.
  * 뒤를 14시간까지 여는 건 조용한 시간(21~09시) 때문이다 — 밤에 담아두고 간 사람을
  * 아침 첫 실행에서 주워야 한다. 이 창이 좁으면 밤 이탈은 통째로 사라진다.
+ *
+ * 🔴 2026-12-04 1시간 → 3시간 (#338). 이 저니를 받은 사람의 차단 비율이 저니 중 가장 높았다
+ *    (11/4~11/26 수신자를 12/4 에 조회). 결제창에서 막 나온 사람에게 1시간 만에
+ *    말을 거는 게 재촉으로 읽힌다고 보고 담기 저니(3시간)와 맞췄다. 2주 뒤 차단·회수율을 비교한다.
  */
-const MIN_AGE_HOURS = 1;
+const MIN_AGE_HOURS = 3;
 const MAX_AGE_HOURS = 14;
 
 /** 클릭 추적 링크가 사는 곳. myshopify 주소보다 이쪽이 고객에게 훨씬 덜 낯설다. */
@@ -207,7 +256,7 @@ function resolveLineUserId(c: {
  *     하루 1통 한도 때문에 정작 신호가 강한 복구 저니가 막힌다.
  */
 async function fetchCandidates(token: string, now: number): Promise<Candidate[]> {
-  const lookbackH = Math.max(MAX_AGE_HOURS, CART_ADD_MAX_H);
+  const lookbackH = ABANDON_LOOKBACK_H;
   const since = new Date(now - lookbackH * 3600_000).toISOString().slice(0, 10);
   const out: Candidate[] = [];
   let cursor: string | null = null;
@@ -284,8 +333,24 @@ async function fetchCandidates(token: string, now: number): Promise<Candidate[]>
  * ⚠️ 이게 없으면 방금 결제한 사람에게 "장바구니가 남아 있다"고 보낸다.
  *    대기했다 보낼 때도 이 확인을 다시 해야 한다 — 조건은 대기하는 동안 바뀐다.
  */
-async function fetchRecentBuyers(token: string, now: number): Promise<Set<string>> {
-  const since = new Date(now - (MAX_AGE_HOURS + 2) * 3600_000).toISOString();
+/**
+ * 고객별 가장 최근 주문 시각(ms). 「샀는가」는 기간이 아니라 **사건(이탈·담기) 시각 기준**으로 본다 (#338).
+ *
+ * 읽는 범위를 사흘 남짓으로 늘리면서, 「기간 안에 주문이 있으면 제외」로 두면 사흘 전에 산 사람이
+ * 오늘 새로 버린 장바구니까지 막힌다. 그래서 사건 24시간 전 이후의 주문만 「샀다」로 본다 —
+ * 예전 판정(최근 하루 남짓 안의 주문)과 같은 폭이다.
+ */
+export type BuyerTimes = Map<string, number>;
+const BOUGHT_BEFORE_EVENT_H = 24;
+export function boughtAround(buyers: BuyerTimes, gid: string | undefined, eventAt: number): boolean {
+  if (!gid) return false;
+  const at = buyers.get(gid);
+  return at !== undefined && at >= eventAt - BOUGHT_BEFORE_EVENT_H * 3600_000;
+}
+
+async function fetchRecentBuyers(token: string, now: number): Promise<BuyerTimes> {
+  // 2통째·유예까지 보려면 사흘 남짓을 봐야 한다 (#338). 250건 한 쪽이라 큰 세일 땐 모자랄 수 있다.
+  const since = new Date(now - (ABANDON_LOOKBACK_H + 2) * 3600_000).toISOString();
   const res = await adminGraphQL<{
     data?: { orders?: { edges: { node: { createdAt: string; customer: { id: string } | null } }[] } };
   }>(
@@ -297,11 +362,14 @@ async function fetchRecentBuyers(token: string, now: number): Promise<Set<string
     }`,
     { q: `created_at:>=${since.slice(0, 10)}` },
   );
-  const set = new Set<string>();
+  const map: BuyerTimes = new Map();
   for (const e of res?.data?.orders?.edges ?? []) {
-    if (e.node.customer?.id) set.add(e.node.customer.id);
+    const id = e.node.customer?.id;
+    if (!id) continue;
+    const at = new Date(e.node.createdAt).getTime();
+    if ((map.get(id) ?? -Infinity) < at) map.set(id, at);
   }
-  return set;
+  return map;
 }
 
 /**
@@ -461,12 +529,15 @@ interface JourneyPlan {
 async function planCartRecovery(
   now: number,
   abandoned: Candidate[],
-  buyers: Set<string>,
+  buyers: BuyerTimes,
 ): Promise<JourneyPlan> {
-  const handled = await alreadyHandled(CART_RECOVERY);
+  const [handled, deferred] = await Promise.all([alreadyHandled(CART_RECOVERY), loadDeferred(CART_RECOVERY, now)]);
 
-  const candidates = abandoned.filter((c) => c.ageH >= MIN_AGE_HOURS && c.ageH <= MAX_AGE_HOURS);
-  const fresh = candidates.filter((c) => !buyers.has(c.customerGid) && !handled.has(c.checkoutId));
+  const candidates = abandoned.filter((c) =>
+    inWindowWithGrace(c.ageH, MIN_AGE_HOURS, MAX_AGE_HOURS + 1e-9, GRACE_H[CART_RECOVERY], deferred.has(c.checkoutId)),
+  );
+  const bought = (c: Candidate) => boughtAround(buyers, c.customerGid, new Date(c.createdAt).getTime());
+  const fresh = candidates.filter((c) => !bought(c) && !handled.has(c.checkoutId));
 
   // 같은 사람이 여러 번 이탈했으면 가장 최근 것 하나만
   const perUser = new Map<string, Candidate>();
@@ -479,7 +550,7 @@ async function planCartRecovery(
     journey: CART_RECOVERY,
     found: candidates.length,
     excluded: {
-      구매함: candidates.filter((c) => buyers.has(c.customerGid)).length,
+      구매함: candidates.filter(bought).length,
       이미발송: candidates.filter((c) => handled.has(c.checkoutId)).length,
     },
     // 실제로 나갈 링크(추적 링크) 그대로 만든다 — 문안 확인이 링크 확인을 겸해야 한다
@@ -521,7 +592,8 @@ async function fetchCartSnapshots(now: number): Promise<CartSnapshot[]> {
   if (!db) return [];
 
   // 창보다 넉넉히 읽는다 — 창 밖의 더 최신 스냅샷이 있으면 그 사람은 대상이 아니어야 한다
-  const since = new Date(now - (CART_ADD_MAX_H + 6) * 3600_000).toISOString();
+  // 2통째 저니가 1통째 때의 카트가 그대로인지 보려면 며칠 전 것까지 필요하다 (#338)
+  const since = new Date(now - SNAPSHOT_LOOKBACK_H * 3600_000).toISOString();
   // 🔴 정렬과 상한을 명시한다. PostgREST 는 기본 상한(보통 1,000행)에서 **조용히** 자르는데,
   //    카트는 바뀔 때마다 한 줄씩 쌓여서 로그인 쇼핑객이 늘면 금방 넘는다.
   //    최신순으로 자르면 잘리는 쪽이 항상 '더 오래된 행'이라, 사람마다 마지막 카트를
@@ -640,11 +712,13 @@ export function selectCartAddTargets(input: {
   now: number;
   /** 결제창까지 간 사람 — 저니 1 의 몫 */
   checkoutReached: Set<string>;
-  /** 최근 주문한 고객 gid */
-  buyers: Set<string>;
+  /** 고객별 최근 주문 시각 */
+  buyers: BuyerTimes;
   gidByLine: Map<string, string>;
   /** 이미 이 카트 구성으로 보낸 ref */
   handled: Set<string>;
+  /** 하루 한도에 밀려 미뤄 둔 ref — 이것만 창 뒤 유예 구간에서 다시 줍는다 (#338) */
+  deferred?: Set<string>;
 }): {
   inWindow: number;
   emptied: number;
@@ -654,10 +728,17 @@ export function selectCartAddTargets(input: {
   fresh: CartSnapshot[];
 } {
   const { snapshots, now, checkoutReached, buyers, gidByLine, handled } = input;
+  const deferred = input.deferred ?? new Set<string>();
 
   const inWindow = snapshots.filter((s) => {
     const ageH = (now - s.at) / 3600_000;
-    return ageH >= CART_ADD_MIN_H && ageH <= CART_ADD_MAX_H;
+    return inWindowWithGrace(
+      ageH,
+      CART_ADD_MIN_H,
+      CART_ADD_MAX_H + 1e-9,
+      GRACE_H[CART_ADD],
+      s.items.length > 0 && deferred.has(cartKey(s.lineUserId, s.items)),
+    );
   });
 
   // 사람당 하나로 접는다. fetchCartSnapshots 가 이미 접어서 주지만, 여기서 한 사람이
@@ -670,7 +751,7 @@ export function selectCartAddTargets(input: {
   });
   const boughtOf = (s: CartSnapshot) => {
     const gid = gidByLine.get(s.lineUserId);
-    return !!gid && buyers.has(gid);
+    return boughtAround(buyers, gid, s.at);
   };
 
   return {
@@ -693,11 +774,12 @@ async function planCartAdd(
   /** 결제창까지 간 사람 — 저니 1 의 몫이라 여기서 뺀다 */
   checkoutReached: Set<string>,
   members: Member[],
-  buyers: Set<string>,
+  buyers: BuyerTimes,
 ): Promise<JourneyPlan> {
-  const [snapshots, handled] = await Promise.all([
+  const [snapshots, handled, deferred] = await Promise.all([
     fetchCartSnapshots(now),
     alreadyHandled(CART_ADD),
+    loadDeferred(CART_ADD, now),
   ]);
 
   const gidByLine = new Map<string, string>();
@@ -710,6 +792,7 @@ async function planCartAdd(
     buyers,
     gidByLine,
     handled,
+    deferred,
   });
 
   return {
@@ -935,9 +1018,10 @@ async function planRepeatPurchase(
   members: Member[],
   token: string,
 ): Promise<JourneyPlan> {
-  const [lastOrders, handled] = await Promise.all([
+  const [lastOrders, handled, deferred] = await Promise.all([
     fetchLastOrders(token, now),
     alreadyHandled(REPEAT_PURCHASE),
+    loadDeferred(REPEAT_PURCHASE, now),
   ]);
 
   const lineByGid = new Map<string, string>();
@@ -953,7 +1037,7 @@ async function planRepeatPurchase(
     const readyAt = readyAtOf(o);
     if (readyAt === null) return false;
     const ageH = (now - readyAt) / 3600_000;
-    return ageH >= REPEAT_MIN_H && ageH < REPEAT_MAX_H;
+    return inWindowWithGrace(ageH, REPEAT_MIN_H, REPEAT_MAX_H, GRACE_H[REPEAT_PURCHASE], deferred.has(o.orderGid));
   });
 
   const fresh = inWindow.filter((o) => lineByGid.has(o.customerGid) && !handled.has(o.orderGid));
@@ -1016,11 +1100,11 @@ const FIRST_PURCHASE_TEXT = firstPurchaseText(FIRST_PURCHASE_URL);
 const INVITE_FIRST_PURCHASE_TEXT = firstPurchaseText(INVITE_FIRST_PURCHASE_URL);
 
 async function planFirstPurchase(now: number, members: Member[]): Promise<JourneyPlan> {
-  const handled = await alreadyHandled(FIRST_PURCHASE);
+  const [handled, deferred] = await Promise.all([alreadyHandled(FIRST_PURCHASE), loadDeferred(FIRST_PURCHASE, now)]);
 
   const inWindow = members.filter((m) => {
     const ageH = (now - new Date(m.createdAt).getTime()) / 3600_000;
-    return ageH >= FIRST_PURCHASE_MIN_H && ageH < FIRST_PURCHASE_MAX_H;
+    return inWindowWithGrace(ageH, FIRST_PURCHASE_MIN_H, FIRST_PURCHASE_MAX_H, GRACE_H[FIRST_PURCHASE], deferred.has(m.gid));
   });
   const eligible = inWindow.filter((m) => m.orders === 0 && !!m.lineUserId && !handled.has(m.gid));
 
@@ -1042,6 +1126,211 @@ async function planFirstPurchase(now: number, members: Member[]): Promise<Journe
       name: '연결 직후 첫 구매 유도',
       utm: FIRST_PURCHASE_UTM,
     },
+  };
+}
+
+/* ─── 저니 5 — 장바구니 이탈 2통째 (#338) ─────────────────────────────────────
+ *
+ * 결제창 이탈 복구·담기 이탈 1통째를 받고 24~36시간이 지나도 안 산 사람에게 한 번 더.
+ * 일본 LINE CRM 도구들의 기본 구성(1~2시간 → 24시간)을 따른다. 할인은 붙이지 않는다.
+ *
+ * 1통째 그대로의 카트일 때만 보낸다.
+ *   - 결제창 이탈: 그 체크아웃이 아직 이탈 목록에 있고(복구 링크를 다시 쓴다), 그 뒤 주문이 없을 것
+ *   - 담기 이탈: 그 사람의 마지막 카트가 1통째 때와 같은 구성일 것. 바뀌었으면 새 의도라
+ *     담기 저니가 다시 판단하고, 비웠으면 보내지 않는다.
+ * 2통째 기록의 ref 는 `fu:<1통째 ref>` — 1통째 한 건에 2통째 한 건.
+ */
+interface FirstSend {
+  journey: string;
+  ref: string;
+  userId: string;
+  at: number;
+}
+
+async function fetchFirstCartSends(now: number): Promise<FirstSend[]> {
+  const db = supabase();
+  if (!db) return [];
+  const since = new Date(now - (FOLLOWUP_MAX_H + GRACE_H[CART_FOLLOWUP] + 1) * 3600_000).toISOString();
+  const out: FirstSend[] = [];
+  for (let from = 0; from < 20_000; from += 1000) {
+    const { data, error } = await db
+      .from('events')
+      .select('session_id, created_at, properties')
+      .eq('event_type', SEND_EVENT)
+      .in('properties->>journey', [CART_RECOVERY, CART_ADD])
+      .gte('created_at', since)
+      .order('created_at', { ascending: true })
+      .range(from, from + 999);
+    if (error) throw new Error(`1통째 기록 조회 실패: ${error.message}`);
+    for (const row of (data ?? []) as {
+      session_id: string;
+      created_at: string;
+      properties: { journey?: string; ref?: string; delivery?: string } | null;
+    }[]) {
+      const p = row.properties;
+      // 친구가 아니어서 안 닿은 1통째에는 2통째도 없다
+      if (!p?.journey || !p.ref || p.delivery === 'not-friend' || !row.session_id.startsWith('line:')) continue;
+      out.push({ journey: p.journey, ref: p.ref, userId: row.session_id.slice(5), at: new Date(row.created_at).getTime() });
+    }
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
+export function buildCartFollowupMessage(itemTitle: string | null, itemCount: number, url: string): string {
+  const first = stripControl(itemTitle ?? '').trim();
+  const what = first ? `「${first}」${itemCount > 1 ? ` ほか${itemCount - 1}点` : ''}` : 'カートの商品';
+  return [
+    'BITE ME JAPANです🐾',
+    '',
+    `前回お知らせした${what}、`,
+    'まだカートに残っています。',
+    '',
+    // 재촉 대신 질문 창구를 연다. 망설이는 이유(사이즈·사용법)를 풀어 주는 쪽이 2통째의 역할이다.
+    'サイズや使い方で迷われている場合は、',
+    'このトークでお気軽にご質問ください。',
+    '',
+    '▼ カートを開く',
+    url,
+  ].join('\n');
+}
+
+async function planCartFollowup(
+  now: number,
+  abandoned: Candidate[],
+  buyers: BuyerTimes,
+  members: Member[],
+): Promise<JourneyPlan> {
+  const [firsts, snapshots, handled, deferred] = await Promise.all([
+    fetchFirstCartSends(now),
+    fetchCartSnapshots(now),
+    alreadyHandled(CART_FOLLOWUP),
+    loadDeferred(CART_FOLLOWUP, now),
+  ]);
+  const byCheckout = new Map(abandoned.map((c) => [c.checkoutId, c]));
+  const latestCart = new Map(snapshots.map((s) => [s.lineUserId, s]));
+  const gidByLine = new Map<string, string>();
+  for (const m of members) if (m.lineUserId) gidByLine.set(m.lineUserId, m.gid);
+
+  const inWindow = firsts.filter((f) =>
+    inWindowWithGrace((now - f.at) / 3600_000, FOLLOWUP_MIN_H, FOLLOWUP_MAX_H, GRACE_H[CART_FOLLOWUP], deferred.has(`fu:${f.ref}`)),
+  );
+  const excluded = { 구매함: 0, 카트바뀜: 0, 이미발송: 0 };
+  const candidates: JourneyPlan['candidates'] = [];
+  const seenUser = new Set<string>();
+
+  // 최근 1통째부터 — 한 사람에게 2통째는 한 번에 하나
+  for (const f of [...inWindow].sort((a, b) => b.at - a.at)) {
+    const ref = `fu:${f.ref}`;
+    if (handled.has(ref)) {
+      excluded.이미발송++;
+      continue;
+    }
+    if (seenUser.has(f.userId)) continue;
+
+    if (f.journey === CART_RECOVERY) {
+      const c = byCheckout.get(f.ref);
+      if (!c) {
+        // 이탈 목록에서 사라졌다 = 결제를 마쳤거나 Shopify 가 정리했다. 어느 쪽이든 보내지 않는다
+        excluded.카트바뀜++;
+        continue;
+      }
+      if (boughtAround(buyers, c.customerGid, new Date(c.createdAt).getTime())) {
+        excluded.구매함++;
+        continue;
+      }
+      seenUser.add(f.userId);
+      candidates.push({
+        userId: f.userId,
+        ref,
+        text: buildCartFollowupMessage(c.itemTitle, c.itemCount, trackedUrl(c.recoveryUrl, c.checkoutId)),
+        note: `1통째(결제창) ${new Date(f.at).toISOString()}`,
+      });
+    } else {
+      const s = latestCart.get(f.userId);
+      if (!s || s.items.length === 0 || cartKey(s.lineUserId, s.items) !== f.ref) {
+        excluded.카트바뀜++;
+        continue;
+      }
+      const gid = gidByLine.get(f.userId);
+      if (boughtAround(buyers, gid, s.at)) {
+        excluded.구매함++;
+        continue;
+      }
+      seenUser.add(f.userId);
+      const count = s.items.reduce((n, i) => n + i.quantity, 0);
+      candidates.push({
+        userId: f.userId,
+        ref,
+        text: buildCartFollowupMessage(s.items[0]?.title ?? null, count, cartRestoreUrl(s.items)),
+        note: `1통째(담기) ${new Date(f.at).toISOString()}`,
+      });
+    }
+  }
+
+  return {
+    journey: CART_FOLLOWUP,
+    pool: firsts.length,
+    found: inWindow.length,
+    excluded,
+    candidates,
+    record: {
+      campaignId: `journey_${CART_FOLLOWUP}`,
+      name: '장바구니 이탈 2통째',
+      // 링크는 1통째와 같다(결제창=클릭 추적, 담기=`/r/` UTM). 주문 기여는 1통째 저니와 섞이므로
+      // 이 저니의 효과는 「켜기 전후 장바구니 회수율」로 본다.
+      utm: null,
+    },
+  };
+}
+
+/* ─── 저니 6 — 웰컴 쿠폰 리마인드 (#338) ──────────────────────────────────────
+ *
+ * 연결 다음 날(저니 4) 한 통 뒤로는 아무 말도 없었다. 7일째에 아직 안 산 사람에게 쿠폰이
+ * 남아 있다고 한 번만 알린다. 문장은 저니 4 와 같은 원칙 — 「初回」라고 단정하지 않는다.
+ */
+const welcomeD7Url = (code: string) =>
+  `https://biteme.co.jp/discount/${code}?utm_source=line&utm_medium=line&utm_campaign=${WELCOME_D7_UTM}`;
+const welcomeD7Text = (url: string) =>
+  [
+    'BITE ME JAPANです🐾',
+    '',
+    'ご登録時の10%OFFクーポン、',
+    'まだお使いいただけます🎁',
+    '（お一人さま1回限り・お会計時に自動で入ります）',
+    '',
+    'いま人気のアイテムを見る👇',
+    url,
+  ].join('\n');
+const WELCOME_D7_TEXT = welcomeD7Text(welcomeD7Url('WELCOME10'));
+const INVITE_WELCOME_D7_TEXT = welcomeD7Text(welcomeD7Url('LINKUP10'));
+
+async function planWelcomeD7(now: number, members: Member[]): Promise<JourneyPlan> {
+  const [handled, deferred] = await Promise.all([alreadyHandled(WELCOME_D7), loadDeferred(WELCOME_D7, now)]);
+  const inWindow = members.filter((m) =>
+    inWindowWithGrace(
+      (now - new Date(m.createdAt).getTime()) / 3600_000,
+      WELCOME_D7_MIN_H,
+      WELCOME_D7_MAX_H,
+      GRACE_H[WELCOME_D7],
+      deferred.has(m.gid),
+    ),
+  );
+  const eligible = inWindow.filter((m) => m.orders === 0 && !!m.lineUserId && !handled.has(m.gid));
+  return {
+    journey: WELCOME_D7,
+    found: inWindow.length,
+    excluded: {
+      구매함: inWindow.filter((m) => m.orders > 0).length,
+      발송불가: inWindow.filter((m) => !m.lineUserId).length,
+      이미발송: inWindow.filter((m) => handled.has(m.gid)).length,
+    },
+    candidates: eligible.map((m) => ({
+      userId: m.lineUserId as string,
+      ref: m.gid,
+      text: m.source === 'invite' ? INVITE_WELCOME_D7_TEXT : WELCOME_D7_TEXT,
+    })),
+    record: { campaignId: `journey_${WELCOME_D7}`, name: '웰컴 쿠폰 리마인드 (7일)', utm: WELCOME_D7_UTM },
   };
 }
 
@@ -1069,7 +1358,15 @@ async function deliver(plan: JourneyPlan, now: number, dryRun: boolean): Promise
     // userId 는 싣지 않는다. 문안은 실제로 나갈 것 그대로 보여준다.
     samples: targets.slice(0, 2).map((c) => ({ text: c.text, note: c.note })),
   };
+  // 하루 한도에 밀린 사람은 버리지 않고 적어 둔다 — 다음 실행부터 유예 구간에서 다시 줍는다 (#338).
+  // 주·월 한도에 걸린 사람은 미루지 않는다.
+  const dayCapped = cap.capped.filter((id) => cap.reasons[id] === 'day').map((id) => byUser.get(id)!);
+  base.excluded['미룸(하루한도)'] = dayCapped.length;
   if (dryRun) return base;
+  if (dayCapped.length > 0) {
+    const already = await loadDeferred(plan.journey, now);
+    await recordDefers(plan.journey, dayCapped, already);
+  }
 
   const delivered: { userId: string; ref: string }[] = [];
   for (const c of targets) {
@@ -1137,6 +1434,13 @@ export function journeyCopy(): Record<string, CopyVariant[]> {
       { label: '일반 연결 (WELCOME10)', text: FIRST_PURCHASE_TEXT },
       { label: '연결 유도 발송으로 연결 (LINKUP10)', text: INVITE_FIRST_PURCHASE_TEXT },
     ],
+    [CART_FOLLOWUP]: [
+      { label: null, text: buildCartFollowupMessage(ITEM, 2, '〔고객별 장바구니 복구 링크〕') },
+    ],
+    [WELCOME_D7]: [
+      { label: '일반 연결 (WELCOME10)', text: WELCOME_D7_TEXT },
+      { label: '연결 유도 발송으로 연결 (LINKUP10)', text: INVITE_WELCOME_D7_TEXT },
+    ],
   };
 }
 
@@ -1144,7 +1448,8 @@ export function journeyCopy(): Record<string, CopyVariant[]> {
 function enabledJourneys(): string[] {
   const raw = (process.env.LINE_JOURNEY_ENABLED ?? '').trim();
   if (!raw) return [];
-  if (raw === 'all') return [...JOURNEY_ORDER];
+  // `all` 은 예전부터 있던 저니만 — 새 저니는 이름을 적어야 켜진다 (OPT_IN_JOURNEYS)
+  if (raw === 'all') return JOURNEY_ORDER.filter((j) => !OPT_IN_JOURNEYS.has(j));
   const set = new Set(raw.split(',').map((v) => v.trim()));
   return JOURNEY_ORDER.filter((j) => set.has(j));
 }
@@ -1214,16 +1519,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const token = await getAdminToken();
     const runs = (j: (typeof JOURNEY_ORDER)[number]) => dryRun || enabled.includes(j);
-    const needsCarts = runs(CART_RECOVERY) || runs(CART_ADD);
+    const needsCarts = runs(CART_RECOVERY) || runs(CART_ADD) || runs(CART_FOLLOWUP);
 
     // 공용 조회는 여기서 한 번만 한다. 저니마다 부르면 한 번 실행에 고객 목록을 두 번,
     // 최근 주문을 두 번 훑어서 함수 시간을 다 쓴다 — 발송 도중에 타임아웃이 나면
     // 중복 방지 기록(recordSends)이 안 남아 다음 시간에 같은 사람에게 또 나간다.
     const [members, buyers] = await Promise.all([
-      runs(CART_ADD) || runs(REPEAT_PURCHASE) || runs(FIRST_PURCHASE)
+      runs(CART_ADD) || runs(CART_FOLLOWUP) || runs(REPEAT_PURCHASE) || runs(FIRST_PURCHASE) || runs(WELCOME_D7)
         ? fetchAudience()
         : Promise.resolve([] as Member[]),
-      needsCarts ? fetchRecentBuyers(token, now) : Promise.resolve(new Set<string>()),
+      needsCarts ? fetchRecentBuyers(token, now) : Promise.resolve(new Map() as BuyerTimes),
     ]);
 
     // 결제창 이탈은 한 번만 읽어 두 저니가 나눠 쓴다 (저니 1 = 대상, 저니 2 = 제외 조건).
@@ -1236,7 +1541,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return null;
       });
     }
-    const checkoutReached = new Set((abandoned ?? []).map((c) => c.lineUserId));
+    // 이탈 목록은 2통째 때문에 며칠 치를 읽는다(#338). 「결제창까지 갔다」 판정은 예전처럼
+    // 담기 저니가 볼 수 있는 기간(창+유예) 안의 이탈만 쓴다 — 사흘 전 결제창 이탈로 오늘의 새 카트를 막지 않게.
+    const checkoutReached = new Set(
+      (abandoned ?? [])
+        .filter((c) => c.ageH <= Math.max(MAX_AGE_HOURS, CART_ADD_MAX_H) + GRACE_H[CART_ADD])
+        .map((c) => c.lineUserId),
+    );
     const results: RunResult[] = [];
 
     // ── 실행 순서 ────────────────────────────────────────────────────────────
@@ -1252,11 +1563,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // 드라이런은 꺼져 있어도 "켜면 어떻게 되는지"를 보여줘야 하므로 전부 돈다
       if (!runs(j)) continue;
       // 이탈 조회가 실패한 실행에서는 카트 두 저니를 건너뛴다 (없는 데이터로 판정하지 않는다)
-      if ((j === CART_RECOVERY || j === CART_ADD) && abandoned === null) continue;
+      if ((j === CART_RECOVERY || j === CART_ADD || j === CART_FOLLOWUP) && abandoned === null) continue;
       if (j === CART_RECOVERY) plans.push(await planCartRecovery(now, abandoned!, buyers));
       if (j === CART_ADD) plans.push(await planCartAdd(now, checkoutReached, members, buyers));
       if (j === REPEAT_PURCHASE) plans.push(await planRepeatPurchase(now, members, token));
       if (j === FIRST_PURCHASE) plans.push(await planFirstPurchase(now, members));
+      if (j === CART_FOLLOWUP) plans.push(await planCartFollowup(now, abandoned!, buyers, members));
+      if (j === WELCOME_D7) plans.push(await planWelcomeD7(now, members));
     }
 
     sortByPriority(plans);
