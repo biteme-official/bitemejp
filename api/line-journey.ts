@@ -76,7 +76,7 @@ const GRACE_H: Record<string, number> = {
  * 표본이 모자라 신호 세기(카트에 담았다 > 3주 전에 샀다)로 그 사이에 둔다.
  * 숫자가 쌓이면 이 줄을 다시 볼 것 — 순서를 정하는 건 모수가 아니라 회수율이다.
  */
-const JOURNEY_ORDER = [CART_RECOVERY, CART_ADD, CART_FOLLOWUP, REPEAT_PURCHASE, FIRST_PURCHASE, WELCOME_D7] as const;
+export const JOURNEY_ORDER = [CART_RECOVERY, CART_ADD, CART_FOLLOWUP, REPEAT_PURCHASE, FIRST_PURCHASE, WELCOME_D7] as const;
 
 /**
  * 장바구니 이탈 2통째를 보내는 시점 — 1통째를 보내고 24~36시간 뒤.
@@ -385,7 +385,7 @@ const HANDLED_LOOKBACK_DAYS: Record<string, number> = {
 };
 
 /** 이 저니로 이미 보낸 대상(ref) 집합. 체크아웃당·사람당·주문당 1회를 이걸로 지킨다. */
-async function alreadyHandled(journey: string): Promise<Set<string>> {
+async function alreadyHandled(journey: string, eventType: string = SEND_EVENT): Promise<Set<string>> {
   const db = supabase();
   if (!db) return new Set();
   const days = HANDLED_LOOKBACK_DAYS[journey] ?? 5;
@@ -397,7 +397,7 @@ async function alreadyHandled(journey: string): Promise<Set<string>> {
     const { data, error } = await db
       .from('events')
       .select('properties')
-      .eq('event_type', SEND_EVENT)
+      .eq('event_type', eventType)
       .eq('properties->>journey', journey)
       .gte('created_at', since)
       .order('created_at', { ascending: true })
@@ -1335,6 +1335,52 @@ async function planWelcomeD7(now: number, members: Member[]): Promise<JourneyPla
 }
 
 /**
+ * 꺼진 저니의 「켰다면 보냈을 대상」 기록 (#340) — 켜기 전에 하루 몇 통 나갈지 보려고.
+ *
+ * 실제 발송과 같은 빈도 제한을 거친 뒤 남는 사람만, 대상(ref)마다 한 번 적는다(매시간 같은 사람을 다시 세지 않게).
+ * 메시지는 보내지 않는다. `line_send` 와 이름이 달라 빈도 제한에 들어가지 않는다.
+ * 실제로 켜면 다른 저니와 한도를 나눠 쓰므로 이 수보다 조금 적게 나간다.
+ */
+export const SHADOW_EVENT = 'line_shadow';
+
+/** 저니 이름 — 통계 화면용 */
+export const JOURNEY_NAMES: Record<string, string> = {
+  [CART_RECOVERY]: '장바구니 이탈 복구',
+  [CART_ADD]: '장바구니 담기 이탈',
+  [CART_FOLLOWUP]: '장바구니 이탈 2통째',
+  [REPEAT_PURCHASE]: '재구매 유도',
+  [FIRST_PURCHASE]: '연결 직후 첫 구매 유도',
+  [WELCOME_D7]: '웰컴 쿠폰 리마인드 (7일)',
+};
+
+async function recordShadow(plan: JourneyPlan, now: number): Promise<number> {
+  const db = supabase();
+  if (!db || plan.candidates.length === 0) return 0;
+  const byUser = new Map(plan.candidates.map((c) => [c.userId, c]));
+  const [cap, seen] = await Promise.all([
+    applyFrequencyCap([...byUser.keys()], now),
+    alreadyHandled(plan.journey, SHADOW_EVENT),
+  ]);
+  const rows = cap.allowed
+    .map((id) => byUser.get(id)!)
+    .filter((c) => !seen.has(c.ref))
+    .map((c) => ({
+      event_type: SHADOW_EVENT,
+      session_id: `line:${c.userId}`,
+      properties: { journey: plan.journey, ref: c.ref, name: plan.record.name },
+      page_path: `/journey/${plan.journey}`,
+      referrer: null,
+    }));
+  if (rows.length === 0) return 0;
+  const { error } = await db.from('events').insert(rows);
+  if (error) {
+    console.error('[LINE Journey] 예상 발송 기록 실패:', error.message);
+    return 0;
+  }
+  return rows.length;
+}
+
+/**
  * 계획 하나를 실제로 내보낸다.
  *
  * 빈도 제한은 **여기서** 건다. 계획 단계가 아니라 발송 직전에 걸어야, 같은 실행에서
@@ -1445,7 +1491,7 @@ export function journeyCopy(): Record<string, CopyVariant[]> {
 }
 
 /** `LINE_JOURNEY_ENABLED` 에 적힌 저니만 돈다. `all` 이면 전부. 값이 없으면 아무것도 안 보낸다. */
-function enabledJourneys(): string[] {
+export function enabledJourneys(): string[] {
   const raw = (process.env.LINE_JOURNEY_ENABLED ?? '').trim();
   if (!raw) return [];
   // `all` 은 예전부터 있던 저니만 — 새 저니는 이름을 적어야 켜진다 (OPT_IN_JOURNEYS)
@@ -1518,7 +1564,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const token = await getAdminToken();
-    const runs = (j: (typeof JOURNEY_ORDER)[number]) => dryRun || enabled.includes(j);
+    // 실제 실행에서도 꺼진 저니의 계획을 세운다 — 보내지 않고 「켰다면 보냈을 수」만 기록한다 (#340)
+    const runs = (_j: (typeof JOURNEY_ORDER)[number]) => true;
+    const isOn = (j: string) => enabled.includes(j);
     const needsCarts = runs(CART_RECOVERY) || runs(CART_ADD) || runs(CART_FOLLOWUP);
 
     // 공용 조회는 여기서 한 번만 한다. 저니마다 부르면 한 번 실행에 고객 목록을 두 번,
@@ -1560,7 +1608,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     //    드라이런으로 보는 수와 실행이 보는 수가 어긋나고, `excluded` 집계도 흐려진다.
     const plans: JourneyPlan[] = [];
     for (const j of JOURNEY_ORDER) {
-      // 드라이런은 꺼져 있어도 "켜면 어떻게 되는지"를 보여줘야 하므로 전부 돈다
+      // 꺼진 저니도 계획은 세운다(드라이런은 미리보기, 실제 실행은 예상 발송 기록용)
       if (!runs(j)) continue;
       // 이탈 조회가 실패한 실행에서는 카트 두 저니를 건너뛴다 (없는 데이터로 판정하지 않는다)
       if ((j === CART_RECOVERY || j === CART_ADD || j === CART_FOLLOWUP) && abandoned === null) continue;
@@ -1574,10 +1622,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     sortByPriority(plans);
 
-    for (const plan of plans) {
+    // 켜진 저니를 먼저 보낸다. 그래야 꺼진 저니의 예상 수가 실제 발송이 한도를 쓴 뒤의 값이 된다.
+    const shadowPlans = dryRun ? [] : plans.filter((p) => !isOn(p.journey));
+    for (const plan of dryRun ? plans : plans.filter((p) => isOn(p.journey))) {
       const r = await deliver(plan, now, dryRun);
       results.push(r);
       if (r.quotaExhausted) break; // 남은 저니도 같은 이유로 거절된다
+    }
+    const shadow: Record<string, number> = {};
+    for (const plan of shadowPlans) {
+      // 예상 기록은 덤이다 — 실패해도 실행 결과를 바꾸지 않는다
+      shadow[plan.journey] = await recordShadow(plan, now).catch(() => 0);
     }
 
     if (!dryRun) {
@@ -1598,6 +1653,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // 이번 실행의 순서와 그 근거(모수). 순서가 결과를 가르므로 응답에 남긴다.
       order: plans.map((p) => `${p.journey}:${p.candidates.length}`),
       journeys: results,
+      // 꺼진 저니 — 이번 실행에서 새로 「켰다면 보냈을 대상」으로 기록한 수
+      shadow,
       willSend: results.reduce((s, r) => s + r.willSend, 0),
       sent: results.reduce((s, r) => s + r.sent, 0),
     });
