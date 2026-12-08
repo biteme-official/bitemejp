@@ -1,5 +1,6 @@
 import { next } from '@vercel/edge';
 import { SHOPIFY_API_VERSION } from './api/_shopify-api-version.js';
+import { getBlogPost } from './src/data/blog/posts.js';
 
 /**
  * 검색·쇼핑 크롤러에게 「누가, 무엇을, 얼마에」 파는지가 HTML 원문에 들어간 페이지를 준다.
@@ -62,6 +63,8 @@ const KNOWN_ROUTES: RegExp[] = [
   /^\/admin$/,
   /^\/tokusho$/,
   /^\/about$/,
+  /^\/bf$/,
+  /^\/black-friday$/,
   /^\/discount\/[^/]+$/,
   /^\/a\/[^/]+$/,
   /^\/blog$/,
@@ -126,14 +129,15 @@ async function fetchProduct(idOrHandle: string): Promise<BotProduct | null | und
   const shop = process.env.VITE_SHOPIFY_STORE_DOMAIN;
   const token = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
   if (!shop || !token) return undefined;
-  const variables = /^\d+$/.test(idOrHandle)
-    ? { id: `gid://shopify/Product/${idOrHandle}` }
-    : { handle: decodeURIComponent(idOrHandle) };
   try {
+    const variables = /^\d+$/.test(idOrHandle)
+      ? { id: `gid://shopify/Product/${idOrHandle}` }
+      : { handle: decodeURIComponent(idOrHandle) };
     const res = await fetch(`https://${shop}/api/${SHOPIFY_API_VERSION}/graphql.json`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Shopify-Storefront-Private-Token': token },
       body: JSON.stringify({ query: PRODUCT_QUERY, variables }),
+      signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return undefined;
     const json = (await res.json()) as {
@@ -362,29 +366,121 @@ function html(body: string, status = 200): Response {
   });
 }
 
+interface SeoPage {
+  title: string;
+  description: string;
+  canonical?: string;
+  image?: string;
+  type?: 'website' | 'article' | 'product';
+  noindex?: boolean;
+}
+
+const ABOUT_PAGE: SeoPage = {
+  title: `BITE ME JAPANについて | ${SITE_NAME}`,
+  description: 'BITE ME JAPANの運営会社・所在地・お問い合わせ先・お買い物ガイドをご案内します。',
+  canonical: `${SITE}/about`,
+};
+const BLOG_PAGE: SeoPage = {
+  title: `ブログ | ${SITE_NAME}`,
+  description: '愛犬との毎日に役立つガイド、ヒント、ストーリー。',
+  canonical: `${SITE}/blog`,
+};
+const NOT_FOUND: SeoPage = {
+  title: `ページが見つかりません | ${SITE_NAME}`,
+  description: 'お探しのページは見つかりませんでした。',
+  noindex: true,
+};
+
+/** Keep the built SPA document and React mount untouched: only its head changes. */
+export function replaceSpaHead(source: string, seo: SeoPage): string {
+  const replace = (pattern: RegExp, value: string) => {
+    source = source.replace(pattern, () => value);
+  };
+  const tag = (name: string, value: string, property = false) =>
+    `<meta ${property ? 'property' : 'name'}="${name}" content="${escapeHtml(value)}" />`;
+  replace(/<title>[^<]*<\/title>/i, `<title>${escapeHtml(seo.title)}</title>`);
+  replace(/<meta name="description"[^>]*>/i, tag('description', seo.description));
+  replace(/<link rel="canonical"[^>]*>/i, seo.canonical
+    ? `<link rel="canonical" href="${escapeHtml(seo.canonical)}" />` : '');
+  for (const [name, value] of Object.entries({
+    'og:title': seo.title,
+    'og:description': seo.description,
+    'og:url': seo.canonical || '',
+    'og:type': seo.type || 'website',
+  })) replace(new RegExp(`<meta property="${name}"[^>]*>`, 'i'), value ? tag(name, value, true) : '');
+  for (const [name, value] of Object.entries({
+    'twitter:title': seo.title,
+    'twitter:description': seo.description,
+  })) replace(new RegExp(`<meta name="${name}"[^>]*>`, 'i'), tag(name, value));
+  if (seo.image) {
+    replace(/<meta property="og:image"[^>]*>/i, tag('og:image', seo.image, true));
+    replace(/<meta name="twitter:image"[^>]*>/i, tag('twitter:image', seo.image));
+  }
+  if (seo.noindex) source = source.replace('</head>', '<meta name="robots" content="noindex" />\n</head>');
+  return source;
+}
+
+async function spaResponse(url: URL, seo: SeoPage, status = 200): Promise<Response> {
+  // /index.html is a static asset excluded by the edge matcher; its built script links stay intact.
+  const shell = await fetch(new URL('/index.html', url), {
+    headers: { Accept: 'text/html' },
+  });
+  if (!shell.ok) return new Response('SPA document unavailable', { status: 503 });
+  return new Response(replaceSpaHead(await shell.text(), seo), {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...(seo.noindex ? { 'X-Robots-Tag': 'noindex' } : {}),
+    },
+  });
+}
+
 const PRODUCT_PATH = /^\/product\/([^/]+)\/?$/;
 
 export default async function middleware(request: Request): Promise<Response> {
-  const ua = request.headers.get('user-agent') || '';
-  if (!BOT_UA.test(ua)) return next();
-
   const url = new URL(request.url);
-  const path = url.pathname;
+  const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
+  const bot = BOT_UA.test(request.headers.get('user-agent') || '');
 
   const productMatch = path.match(PRODUCT_PATH);
   if (productMatch) {
     const product = await fetchProduct(productMatch[1]);
-    if (product === undefined) return next(); // 조회 실패 — 판단하지 않는다
-    if (product === null) return html(notFoundPage(), 404);
-    const pct = await fetchDiscountPct(url.origin, product.id);
-    return html(productPage(product, pct));
+    if (product === undefined) return next(); // 조회 실패는 상품 삭제로 판단하지 않는다
+    if (product === null) return bot ? html(notFoundPage(), 404) : spaResponse(url, NOT_FOUND, 404);
+    if (bot) {
+      const pct = await fetchDiscountPct(url.origin, product.id);
+      return html(productPage(product, pct));
+    }
+    return spaResponse(url, {
+      title: `${product.title} | ${SITE_NAME}`,
+      description: product.description.slice(0, 160),
+      canonical: `${SITE}/product/${product.id.split('/').pop()}`,
+      image: product.images[0]?.url,
+      type: 'product',
+    });
   }
 
-  if (path === '/tokusho' || path === '/tokusho/') {
+  if (path === '/tokusho' && bot) {
     const body = await fetchLegalNotice(url.origin);
     return body ? html(legalNoticePage(body)) : next();
   }
 
-  if (!isKnownRoute(path)) return html(notFoundPage(), 404);
+  const postMatch = path.match(/^\/blog\/([^/]+)$/);
+  if (postMatch) {
+    const post = getBlogPost(postMatch[1]);
+    if (!post) return bot ? html(notFoundPage(), 404) : spaResponse(url, NOT_FOUND, 404);
+    return spaResponse(url, {
+      title: `${post.title} | ${SITE_NAME} Blog`,
+      description: post.description,
+      canonical: `${SITE}${path}`,
+      image: new URL(post.coverImage, SITE).href,
+      type: 'article',
+    });
+  }
+
+  if (path === '/about') return spaResponse(url, ABOUT_PAGE);
+  if (path === '/blog') return spaResponse(url, BLOG_PAGE);
+  if (!isKnownRoute(path)) return bot ? html(notFoundPage(), 404) : spaResponse(url, NOT_FOUND, 404);
   return next();
 }

@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { SHOPIFY_API_VERSION } from './_shopify-api-version.js';
+import { blogPosts } from '../src/data/blog/posts.js';
 
 const SHOP = process.env.VITE_SHOPIFY_STORE_DOMAIN || '';
 const CLIENT_ID = process.env.VITE_SHOPIFY_CLIENT_ID || '';
@@ -76,6 +77,8 @@ async function fetchAllProductHandles(): Promise<{ numericId: string; updatedAt:
 
 const STATIC_PAGES = [
   { loc: '/',        priority: '1.0', changefreq: 'weekly'  },
+  { loc: '/about',   priority: '0.5', changefreq: 'monthly' },
+  { loc: '/blog',    priority: '0.5', changefreq: 'weekly'  },
   { loc: '/contact', priority: '0.5', changefreq: 'monthly' },
   { loc: '/tokusho', priority: '0.4', changefreq: 'monthly' },
   { loc: '/privacy', priority: '0.3', changefreq: 'monthly' },
@@ -84,11 +87,13 @@ const STATIC_PAGES = [
 
 export default async function handler(_req: VercelRequest, res: VercelResponse) {
   try {
-    const today = new Date().toISOString().split('T')[0];
     const products = await fetchAllProductHandles();
 
     const staticUrls = STATIC_PAGES.map(p =>
-      `  <url>\n    <loc>${BASE_URL}${p.loc}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>${p.changefreq}</changefreq>\n    <priority>${p.priority}</priority>\n  </url>`
+      `  <url>\n    <loc>${BASE_URL}${p.loc}</loc>\n    <changefreq>${p.changefreq}</changefreq>\n    <priority>${p.priority}</priority>\n  </url>`
+    );
+    const blogUrls = blogPosts.map(post =>
+      `  <url>\n    <loc>${BASE_URL}/blog/${post.slug}</loc>\n    <lastmod>${post.publishedAt}</lastmod>\n    <changefreq>monthly</changefreq>\n    <priority>0.5</priority>\n  </url>`
     );
 
     const productUrls = products.map(p =>
@@ -99,6 +104,7 @@ export default async function handler(_req: VercelRequest, res: VercelResponse) 
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
       ...staticUrls,
+      ...blogUrls,
       ...productUrls,
       '</urlset>',
     ].join('\n');
