@@ -168,7 +168,7 @@ export default function LaunchTab({ secret }: { secret: string }) {
   };
   const confirmSend = async () => {
     setBusy("send");
-    const total = { sent: 0, notFriend: 0, failed: 0, notOpen: 0 };
+    const total = { sent: 0, notFriend: 0, failed: 0, notOpen: 0, left: 0 };
     const summary = () =>
       `${total.sent}명에게 보냈습니다` +
       (total.notFriend ? ` · 친구 아님 ${total.notFriend}명(미도달)` : "") +
@@ -184,17 +184,25 @@ export default function LaunchTab({ secret }: { secret: string }) {
         total.failed = r.failed;
         total.notOpen = r.notOpen;
         const remaining = r.remaining ?? 0;
+        total.left = remaining;
         if (remaining === 0 || r.sent + r.notFriend === 0) break;
         setSendMsg({ ok: true, text: `${summary()} · 남은 ${remaining}명 이어서 보내는 중…` });
       }
-      setSendMsg({ ok: total.failed === 0, text: summary() });
+      setSendMsg({
+        ok: total.failed === 0 && total.left === 0,
+        text: summary() + (total.left ? ` · 아직 ${total.left}명 남음 — 다시 눌러 주세요` : ""),
+      });
       setSelected(new Set());
       setPreview(null);
       refetch();
     } catch (e) {
-      const done = total.sent + total.notFriend > 0 ? ` (그 전까지 ${summary()} — 다시 누르면 남은 사람에게만 갑니다)` : "";
-      setSendMsg({ ok: false, text: `발송 실패: ${e instanceof Error ? e.message : ""}${done}` });
-      if (done) refetch();
+      // 서버가 중간에 끊겨도 그때까지 보낸 사람은 기록돼 있다 — 목록을 새로 받아 「발송 완료」를 보여 준다
+      const done = total.sent + total.notFriend > 0 ? `그 전까지 ${summary()} · ` : "";
+      setSendMsg({
+        ok: false,
+        text: `발송이 중간에 멈췄습니다(${e instanceof Error ? e.message : ""}). ${done}다시 누르면 아직 못 받은 사람에게만 갑니다`,
+      });
+      refetch();
     } finally {
       setBusy(null);
     }

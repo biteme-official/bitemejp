@@ -49,6 +49,9 @@ const SUB_TTL_DAYS = 180;
  *  넘으면 앞에서부터 이만큼만 보내고 remaining 을 돌려준다. 보낸 사람은 기록돼 다음 호출에서 빠지므로
  *  어드민 화면이 remaining 이 0 이 될 때까지 이어서 부른다. */
 const MAX_PER_RUN = 200;
+/** 한 번 호출에서 발송에 쓰는 시간 — 함수 제한(60초)보다 넉넉히 짧게. 넘으면 거기서 끊고 remaining 으로 넘긴다.
+ *  🔴 200명을 직렬로 보내면 60초를 넘어 504 가 났다(12/14). 인원이 아니라 시간으로 끊는다. */
+const SEND_BUDGET_MS = 40_000;
 
 const PRODUCT_GID = /^gid:\/\/shopify\/Product\/\d+$/;
 
@@ -469,6 +472,7 @@ async function adminList(req: VercelRequest, res: VercelResponse) {
  * 🔴 화면이 「판매 시작」이라고 보여 준 뒤 그새 내려갔을 수 있다 — 보낼 때 상품 상태를 다시 본다.
  */
 async function sendSelected(req: VercelRequest, res: VercelResponse) {
+  const startedAt = Date.now();
   if (!adminOnly(req)) return res.status(401).json({ error: 'Unauthorized' });
 
   let payload: unknown = req.body ?? {};
@@ -535,7 +539,7 @@ async function sendSelected(req: VercelRequest, res: VercelResponse) {
 
     // 200명 넘으면 이번 호출엔 앞 200명만. 나머지는 화면이 이어서 부른다
     const batch = targets.slice(0, MAX_PER_RUN);
-    const out = { ...result, batch: batch.length, remaining: targets.length - batch.length };
+    const out = { ...result, batch: 0, remaining: targets.length };
 
     // LINE 월 발송 한도. 모자라면 아예 보내지 않는다(재입고 알림과 같은 이유)
     const quota = await fetchQuota().catch(() => null);
@@ -546,6 +550,9 @@ async function sendSelected(req: VercelRequest, res: VercelResponse) {
     }
 
     for (const t of batch) {
+      if (Date.now() - startedAt > SEND_BUDGET_MS) break; // 나머지는 화면이 이어서 부른다
+      out.batch++;
+      out.remaining--;
       // 직렬로 보낸다. 병렬은 레이트리밋에 걸리고 어디까지 나갔는지도 흐려진다.
       const r = await pushLine(t.userId, t.text);
       if (r === 'failed') {
@@ -555,17 +562,19 @@ async function sendSelected(req: VercelRequest, res: VercelResponse) {
       if (r === 'sent') out.sent++;
       else out.notFriend++;
       // 친구가 아니어도 기록한다 — 다시 보내도 같은 결과라 「대기」에 계속 남지 않도록
-      for (const s of t.subs) {
-        await recordSends([t.userId], {
-          campaignId: `journey_${JOURNEY}`,
-          journey: JOURNEY,
-          kind: 'transactional',
-          ref: s.ref,
-          name: '오픈 알림',
-          utm: UTM,
-          delivery: r,
-        });
-      }
+      await Promise.all(
+        t.subs.map((s) =>
+          recordSends([t.userId], {
+            campaignId: `journey_${JOURNEY}`,
+            journey: JOURNEY,
+            kind: 'transactional',
+            ref: s.ref,
+            name: '오픈 알림',
+            utm: UTM,
+            delivery: r,
+          }),
+        ),
+      );
     }
 
     console.log(`[LINE Launch] 수동 발송 ${out.sent}건 · 친구아님 ${out.notFriend} · 실패 ${out.failed} · 남은 ${out.remaining}명`);
