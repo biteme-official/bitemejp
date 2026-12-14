@@ -78,6 +78,9 @@
     },
     "api/line-restock.ts": {
       "maxDuration": 60
+    },
+    "api/line-launch.ts": {
+      "maxDuration": 60
     }
   },
   "rewrites": [

@@ -45,7 +45,9 @@ const UTM = 'line_launch';
 
 /** 이보다 오래된 신청은 보지 않는다 */
 const SUB_TTL_DAYS = 180;
-/** 한 번 누를 때 보낼 수 있는 최대 인원 — 함수 시간 안에 끝나도록 */
+/** 한 번 호출에 보내는 최대 인원 — 함수 시간 안에 끝나도록.
+ *  넘으면 앞에서부터 이만큼만 보내고 remaining 을 돌려준다. 보낸 사람은 기록돼 다음 호출에서 빠지므로
+ *  어드민 화면이 remaining 이 0 이 될 때까지 이어서 부른다. */
 const MAX_PER_RUN = 200;
 
 const PRODUCT_GID = /^gid:\/\/shopify\/Product\/\d+$/;
@@ -529,27 +531,29 @@ async function sendSelected(req: VercelRequest, res: VercelResponse) {
       failed: 0,
       samples: targets.slice(0, 2).map((t) => t.text),
     };
-    if (targets.length > MAX_PER_RUN) {
-      return res.status(400).json({ ...result, ok: false, error: `한 번에 ${MAX_PER_RUN}명까지 보낼 수 있습니다 — 상품을 나눠서 골라 주세요` });
-    }
-    if (isDry || targets.length === 0) return res.status(200).json(result);
+    if (isDry || targets.length === 0) return res.status(200).json({ ...result, remaining: 0 });
+
+    // 200명 넘으면 이번 호출엔 앞 200명만. 나머지는 화면이 이어서 부른다
+    const batch = targets.slice(0, MAX_PER_RUN);
+    const out = { ...result, batch: batch.length, remaining: targets.length - batch.length };
 
     // LINE 월 발송 한도. 모자라면 아예 보내지 않는다(재입고 알림과 같은 이유)
     const quota = await fetchQuota().catch(() => null);
+    // 이번 묶음이 아니라 남은 전체로 본다 — 중간에 끊겨 일부만 받는 일이 없도록
     if (quota && quota.remaining !== null && quota.remaining < targets.length) {
       console.error(`[LINE Launch] 🔴 월 한도 부족 — 남은 ${quota.remaining}통 < 보낼 ${targets.length}명. 보류합니다`);
-      return res.status(409).json({ ...result, ok: false, error: `LINE 월 발송 한도 부족 — 남은 ${quota.remaining}통` });
+      return res.status(409).json({ ...out, ok: false, error: `LINE 월 발송 한도 부족 — 남은 ${quota.remaining}통` });
     }
 
-    for (const t of targets) {
+    for (const t of batch) {
       // 직렬로 보낸다. 병렬은 레이트리밋에 걸리고 어디까지 나갔는지도 흐려진다.
       const r = await pushLine(t.userId, t.text);
       if (r === 'failed') {
-        result.failed++;
+        out.failed++;
         continue;
       }
-      if (r === 'sent') result.sent++;
-      else result.notFriend++;
+      if (r === 'sent') out.sent++;
+      else out.notFriend++;
       // 친구가 아니어도 기록한다 — 다시 보내도 같은 결과라 「대기」에 계속 남지 않도록
       for (const s of t.subs) {
         await recordSends([t.userId], {
@@ -564,8 +568,8 @@ async function sendSelected(req: VercelRequest, res: VercelResponse) {
       }
     }
 
-    console.log(`[LINE Launch] 수동 발송 ${result.sent}건 · 친구아님 ${result.notFriend} · 실패 ${result.failed}`);
-    return res.status(200).json(result);
+    console.log(`[LINE Launch] 수동 발송 ${out.sent}건 · 친구아님 ${out.notFriend} · 실패 ${out.failed} · 남은 ${out.remaining}명`);
+    return res.status(200).json(out);
   } catch (error) {
     console.error('[LINE Launch] 발송 오류:', error);
     return res.status(500).json({ error: error instanceof Error ? error.message : '오픈 알림 발송 중 오류' });

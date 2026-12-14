@@ -65,6 +65,8 @@ interface SendResult {
   notFriend: number;
   failed: number;
   samples: string[];
+  /** 실제 발송일 때 — 이번 호출 뒤에 아직 남은 인원(서버가 한 번에 200명씩 보냄) */
+  remaining?: number;
 }
 
 const STATUS: Record<Status, { label: string; className: string }> = {
@@ -166,21 +168,33 @@ export default function LaunchTab({ secret }: { secret: string }) {
   };
   const confirmSend = async () => {
     setBusy("send");
+    const total = { sent: 0, notFriend: 0, failed: 0, notOpen: 0 };
+    const summary = () =>
+      `${total.sent}명에게 보냈습니다` +
+      (total.notFriend ? ` · 친구 아님 ${total.notFriend}명(미도달)` : "") +
+      (total.failed ? ` · 실패 ${total.failed}명 — 다시 골라 보내 주세요` : "") +
+      (total.notOpen ? ` · 판매 전이라 뺀 상품 ${total.notOpen}개` : "");
     try {
-      const r = await postSend(secret, picked, false);
-      setSendMsg({
-        ok: r.failed === 0,
-        text:
-          `${r.sent}명에게 보냈습니다` +
-          (r.notFriend ? ` · 친구 아님 ${r.notFriend}명(미도달)` : "") +
-          (r.failed ? ` · 실패 ${r.failed}명 — 다시 골라 보내 주세요` : "") +
-          (r.notOpen ? ` · 판매 전이라 뺀 상품 ${r.notOpen}개` : ""),
-      });
+      // 서버는 한 번에 200명씩 보내고 남은 인원을 알려 준다 — 다 나갈 때까지 이어서 부른다.
+      // 보낸 사람은 기록돼 다음 호출에서 빠진다. 한 바퀴에 하나도 못 보냈으면(전부 실패) 멈춘다.
+      for (;;) {
+        const r = await postSend(secret, picked, false);
+        total.sent += r.sent;
+        total.notFriend += r.notFriend;
+        total.failed = r.failed;
+        total.notOpen = r.notOpen;
+        const remaining = r.remaining ?? 0;
+        if (remaining === 0 || r.sent + r.notFriend === 0) break;
+        setSendMsg({ ok: true, text: `${summary()} · 남은 ${remaining}명 이어서 보내는 중…` });
+      }
+      setSendMsg({ ok: total.failed === 0, text: summary() });
       setSelected(new Set());
       setPreview(null);
       refetch();
     } catch (e) {
-      setSendMsg({ ok: false, text: `발송 실패: ${e instanceof Error ? e.message : ""}` });
+      const done = total.sent + total.notFriend > 0 ? ` (그 전까지 ${summary()} — 다시 누르면 남은 사람에게만 갑니다)` : "";
+      setSendMsg({ ok: false, text: `발송 실패: ${e instanceof Error ? e.message : ""}${done}` });
+      if (done) refetch();
     } finally {
       setBusy(null);
     }
@@ -363,7 +377,7 @@ export default function LaunchTab({ secret }: { secret: string }) {
 
       <p className="text-[11px] text-muted-foreground">
         최근 {data.ttlDays}일 신청 기준 · 같은 사람이 같은 상품을 여러 번 누르면 한 건 · 고객 이름은 LINE 공식계정 친구일 때만 보입니다 ·{" "}
-        보낼 때 판매 여부를 다시 확인합니다 · 한 번에 최대 {data.maxPerSend ?? 200}명 · 발송 {sends.length}건
+        보낼 때 판매 여부를 다시 확인합니다 · {data.maxPerSend ?? 200}명씩 나눠 이어서 보냅니다 · 발송 {sends.length}건
       </p>
     </div>
   );
