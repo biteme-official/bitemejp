@@ -36,6 +36,7 @@ import { LineFloatingButton } from "./components/layout/LineFloatingButton";
 import { NoticeBanner } from "./components/layout/NoticeBanner";
 import { LoginBanner } from "./components/layout/LoginBanner";
 import { useCartStore } from "@/stores/cartStore";
+import { WishlistSync } from "@/lib/wishlistSync";
 
 const queryClient = new QueryClient();
 
@@ -65,6 +66,7 @@ const App = () => (
       <BrowserRouter>
         <GA4PageViewTracker />
         <CheckoutReturnGuard />
+        <WishlistSync />
         <Toaster />
         <Sonner closeButton />
         <NoticeBanner />
