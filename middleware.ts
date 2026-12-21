@@ -50,6 +50,7 @@ const KNOWN_ROUTES: RegExp[] = [
   /^\/product\/[^/]+$/,
   /^\/checkout$/,
   /^\/r\/[^/]+$/,
+  /^\/q\/[^/]+$/,
   /^\/cart\/restore$/,
   /^\/checkout-return$/,
   /^\/contact$/,

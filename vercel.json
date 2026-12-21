@@ -94,6 +94,7 @@
     { "source": "/api/judgeme-reviews", "destination": "/api/judgeme-reviews" },
     { "source": "/api/shopify-purchase-webhook", "destination": "/api/shopify-purchase-webhook" },
     { "source": "/api/product-feed", "destination": "/api/product-feed" },
+    { "source": "/q/:code", "destination": "/api/qr?code=:code" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ]
 }
