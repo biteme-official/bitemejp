@@ -10,6 +10,7 @@ import { CategoryCircles } from "@/components/home/CategoryCircles";
 import { CategorySections } from "@/components/home/CategorySections";
 import { FeaturedProducts } from "@/components/home/FeaturedProducts";
 import { InstagramReels } from "@/components/home/InstagramReels";
+import { HolidayShippingPopup } from "@/components/home/HolidayShippingPopup";
 import { ProductGrid } from "@/components/shop/ProductGrid";
 import { CategoryNav } from "@/components/shop/CategoryNav";
 import { SortOption } from "@/components/shop/ProductFilters";
@@ -98,6 +99,7 @@ const Index = () => {
         <ProductGrid searchQuery={searchQuery} collectionHandle={selectedCollection} initialSort={sortParam ?? undefined} />
       </main>
       <Footer />
+      <HolidayShippingPopup />
     </div>
   );
 };
