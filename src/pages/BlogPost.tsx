@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { getBlogPost, blogPosts } from "@/data/blog/posts";
 import type { BlogSection, BlogPost as BlogPostType } from "@/data/blog/types";
 import { cn } from "@/lib/utils";
+import { setPageMeta } from "@/lib/page-meta";
 
 function ArticleSchema({ post }: { post: BlogPostType }) {
   const schema = {
@@ -133,33 +134,13 @@ export default function BlogPost() {
 
   useEffect(() => {
     if (post) {
-      document.title = `${post.title} | バイトミー (BITEME) JAPAN Blog`;
-      const metaDesc = document.querySelector('meta[name="description"]');
-      if (metaDesc) metaDesc.setAttribute("content", post.description);
-
-      let ogTitle = document.querySelector('meta[property="og:title"]');
-      if (!ogTitle) {
-        ogTitle = document.createElement("meta");
-        ogTitle.setAttribute("property", "og:title");
-        document.head.appendChild(ogTitle);
-      }
-      ogTitle.setAttribute("content", post.title);
-
-      let ogDesc = document.querySelector('meta[property="og:description"]');
-      if (!ogDesc) {
-        ogDesc = document.createElement("meta");
-        ogDesc.setAttribute("property", "og:description");
-        document.head.appendChild(ogDesc);
-      }
-      ogDesc.setAttribute("content", post.ogDescription);
-
-      let ogImage = document.querySelector('meta[property="og:image"]');
-      if (!ogImage) {
-        ogImage = document.createElement("meta");
-        ogImage.setAttribute("property", "og:image");
-        document.head.appendChild(ogImage);
-      }
-      ogImage.setAttribute("content", post.coverImage);
+      setPageMeta(
+        `${post.title} | バイトミー (BITEME) JAPAN Blog`,
+        post.description,
+        `https://biteme.co.jp/blog/${post.slug}`,
+        new URL(post.coverImage, 'https://biteme.co.jp').href,
+        'article',
+      );
     }
     window.scrollTo(0, 0);
   }, [post]);
