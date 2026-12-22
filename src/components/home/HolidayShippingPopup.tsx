@@ -108,7 +108,7 @@ export function HolidayShippingPopup() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="w-[calc(100%-1.5rem)] max-w-md p-0 gap-0 overflow-hidden border-0 bg-primary rounded-lg max-h-[90vh] overflow-y-auto [&>button]:text-white [&>button]:opacity-90">
+      <DialogContent onOpenAutoFocus={(e) => e.preventDefault()} className="w-[calc(100%-1.5rem)] max-w-md p-0 gap-0 overflow-hidden border-0 bg-primary rounded-lg max-h-[90vh] overflow-y-auto [&>button]:text-white [&>button]:opacity-90">
         <div className="px-4 pt-5 pb-3 text-center text-white">
           <DialogTitle className="text-xl sm:text-2xl font-bold tracking-wide">
             年末年始 発送のご案内
@@ -139,11 +139,11 @@ export function HolidayShippingPopup() {
                   >
                     <div
                       className={cn(
-                        "inline-block text-[13px] sm:text-sm font-bold leading-tight",
+                        "inline-block text-xs sm:text-sm font-bold leading-tight",
                         day.off
-                          ? "rounded-full bg-red-600 text-white px-1.5 py-0.5"
+                          ? "rounded-full bg-red-600 text-white px-1 sm:px-1.5 py-0.5"
                           : day.tone === "resume"
-                            ? "rounded-full bg-emerald-600 text-white px-1.5 py-0.5"
+                            ? "rounded-full bg-emerald-600 text-white px-1 sm:px-1.5 py-0.5"
                             : dowColor(day.dow),
                       )}
                     >
